@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""rrun: run a command (or sharded pytest) on remote SSH workbench hosts."""
+import argparse
+import concurrent.futures as cf
+import hashlib
+import os
+import re
+import shlex
+import subprocess
+import sys
+import threading
+
+DEFAULT_HOSTS = "rhapso-wb,chronos-wb"
+WORK_ROOT = "/work"
+SSH_OPTS = ["-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15"]
+PY_CMDS = ("pytest", "python", "python3")
+SPLIT_WITH = ["--with", "pytest-split", "--with", "pytest-xdist"]
+SUMMARY_RE = re.compile(r"\bin [\d.]+s\b.*|\b\d+ (passed|failed|error|skipped)|no tests ran")
+_print_lock = threading.Lock()
+
+
+def log(msg):
+    with _print_lock:
+        print(msg, flush=True)
+
+
+def find_pyproject(cwd, root):
+    d = os.path.abspath(cwd)
+    root = os.path.abspath(root)
+    while True:
+        if os.path.isfile(os.path.join(d, "pyproject.toml")):
+            return True
+        if d == root or os.path.dirname(d) == d:
+            return False
+        d = os.path.dirname(d)
+
+
+def project_root():
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else os.getcwd()
+
+
+def remote_dir(root):
+    h = hashlib.sha1(os.path.abspath(root).encode()).hexdigest()[:8]
+    return f"{WORK_ROOT}/{os.path.basename(os.path.abspath(root))}-{h}"
+
+
+def probe(host):
+    """Return load1/cores for host, or None if unreachable."""
+    cmd = ["ssh", "-o", "BatchMode=yes", *SSH_OPTS, host, "cat /proc/loadavg; nproc"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return None
+        lines = r.stdout.split("\n")
+        return float(lines[0].split()[0]) / max(int(lines[1].strip()), 1)
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+        return None
+
+
+def probe_all(hosts):
+    """Reachable hosts as [(score, host)], lowest load per core first."""
+    with cf.ThreadPoolExecutor(len(hosts)) as ex:
+        scores = list(ex.map(probe, hosts))
+    return sorted((s, h) for s, h in zip(scores, hosts) if s is not None)
+
+
+def rsync_cmds(host, root, rdir):
+    """Commands to sync root -> host:rdir.
+
+    Why not `--files-from=<git ls-files -z>`: with --files-from rsync turns off
+    recursion, and --delete then removes nothing (and --delete-missing-args only
+    affects listed args). So we use a normal recursive sync with
+    `--filter=':- .gitignore'` (per-directory .gitignore merge: ignored files are
+    excluded, untracked-but-not-ignored are sent, same as git ls-files -co
+    --exclude-standard) plus .git/info/exclude and fixed excludes. Excluded files
+    are protected from --delete (no --delete-excluded), so the remote .venv and
+    node_modules survive. A `.rrun` marker is created in rdir first and the
+    destination is always rdir/, so --delete can never act outside it.
+    """
+    mk = ["ssh", *SSH_OPTS, host, f"mkdir -p {shlex.quote(rdir)} && touch {shlex.quote(rdir)}/.rrun"]
+    rs = ["rsync", "-az", "--delete", "-e", shlex.join(["ssh", *SSH_OPTS]),
+          "--filter=:- .gitignore", "--exclude=.venv", "--exclude=node_modules",
+          "--exclude=.git", "--exclude=.rrun"]
+    if os.path.isfile(os.path.join(root, ".git", "info", "exclude")):
+        rs.append("--exclude-from=" + os.path.join(root, ".git", "info", "exclude"))
+    rs += [root.rstrip("/") + "/", f"{host}:{rdir}/"]
+    return [mk, rs]
+
+
+def is_pytest(cmd):
+    return bool(cmd) and (cmd[0] == "pytest" or cmd[:3] in (["python", "-m", "pytest"], ["python3", "-m", "pytest"]))
+
+
+def remote_script(rdir, cmd, use_uv, has_pyproject, extra_with=(), rel=".", env=(), hook=False):
+    """Shell script: [hook in rdir] -> cd rdir/rel -> exports -> [uv sync] -> cmd."""
+    q = shlex.quote
+    wd = rdir if rel in (".", "") else f"{rdir}/{rel}"
+    parts = []
+    if hook:
+        # hook may append KEY=VAL lines to $RRUN_ENV_FILE; any failure aborts
+        parts += [f"cd {q(rdir)}", 'export RRUN_ENV_FILE="$(mktemp)"', "bash .rrun.sh",
+                  "set -a", '. "$RRUN_ENV_FILE"', "set +a"]
+    parts.append(f"cd {q(wd)}")
+    parts += [f"export {q(e)}" if "=" not in e else "export " + e.split("=", 1)[0] + "=" + q(e.split("=", 1)[1])
+              for e in env]
+    if use_uv:
+        if has_pyproject:
+            parts.append("{ uv sync --all-extras --dev || echo 'rrun: uv sync failed, continuing' >&2; }")
+        parts.append(shlex.join(["uv", "run", *extra_with, *cmd]))
+    else:
+        parts.append(shlex.join(cmd))
+    return " && ".join(parts)
+
+
+def ssh_cmd(host, script, tty):
+    return ["ssh", *(["-t"] if tty else []), *SSH_OPTS, host, shlex.join(["bash", "-lc", script])]
+
+
+def shard_cmd(cmd, n, i):
+    out = list(cmd) + ["--splits", str(n), "--group", str(i)]
+    if not any(a == "-n" or a.startswith("-n") and a[2:].isdigit() or a.startswith("--numprocesses") for a in cmd):
+        out += ["-n", "auto"]
+    return out
+
+
+def sync(host, root, rdir, verbose, dry):
+    for c in rsync_cmds(host, root, rdir):
+        if dry or verbose:
+            log("+ " + shlex.join(c))
+        if dry:
+            continue
+        r = subprocess.run(c, capture_output=not verbose)
+        if r.returncode != 0:
+            log(f"rrun: sync to {host} failed ({c[0]} exit {r.returncode})")
+            return False
+    return True
+
+
+def stream(host, argv, cwd=None):
+    """Run argv, prefix each output line with [host]; return (rc, last summary line)."""
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         bufsize=1, cwd=cwd)
+    PROCS.append(p)
+    summary = ""
+    for line in p.stdout:
+        line = line.rstrip("\n")
+        if SUMMARY_RE.search(line):
+            summary = line.strip()
+        log(f"[{host}] {line}")
+    return p.wait(), summary
+
+
+PROCS = []
+
+
+def run_split(args, cmd, hosts, root, rdir, has_pyproject, rel, hook):
+    if not is_pytest(cmd):
+        sys.exit("rrun: --split requires a pytest command")
+    reachable = [h for _, h in probe_all(hosts)] if not args.dry_run else list(hosts)
+    if not reachable:
+        sys.exit("rrun: no reachable hosts")
+    shards = reachable + (["local"] if args.local else [])
+    n = len(shards)
+    results = {}
+
+    def work(i, h):
+        c = shard_cmd(cmd, n, i)
+        if h == "local":
+            lscript = remote_script(root, c, True, False, SPLIT_WITH, rel, args.env,
+                                    hook and args.local_setup)
+            argv = ["bash", "-c", lscript]
+            if args.dry_run:
+                log("+ " + shlex.join(argv))
+                return h, 0, ""
+            return (h, *stream(h, argv))
+        if not args.no_sync and not sync(h, root, rdir, args.verbose, args.dry_run):
+            return h, 255, "sync failed"
+        argv = ssh_cmd(h, remote_script(rdir, c, True, has_pyproject, SPLIT_WITH, rel, args.env, hook), False)
+        if args.dry_run:
+            log("+ " + shlex.join(argv))
+            return h, 0, ""
+        if args.verbose:
+            log("+ " + shlex.join(argv))
+        return (h, *stream(h, argv))
+
+    try:
+        with cf.ThreadPoolExecutor(n) as ex:
+            for h, rc, summ in ex.map(lambda t: work(*t), enumerate(shards, 1)):
+                results[h] = (rc, summ)
+    except KeyboardInterrupt:
+        for p in PROCS:
+            p.terminate()
+        log("rrun: interrupted")
+        return 130
+    worst = 0
+    for h in shards:
+        rc, summ = results.get(h, (255, ""))
+        log(f"rrun: [{h}] exit={rc} {summ}")
+        worst = worst or rc
+    return worst
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="rrun", usage="rrun [options] -- <cmd...>")
+    ap.add_argument("-H", dest="host", help="single host")
+    ap.add_argument("--hosts", help="comma-separated hosts (default $RRUN_HOSTS)")
+    ap.add_argument("--split", action="store_true", help="shard pytest across all hosts")
+    ap.add_argument("--local", action="store_true", help="with --split, add local machine as a shard")
+    ap.add_argument("--uv", action="store_true", help="force uv sync + uv run")
+    ap.add_argument("-e", dest="env", action="append", default=[], metavar="KEY=VAL")
+    ap.add_argument("--local-setup", action="store_true", help="run .rrun.sh for the local shard too")
+    ap.add_argument("--no-sync", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    argv = sys.argv[1:] if argv is None else argv
+    if "--" in argv:
+        k = argv.index("--")
+        args, cmd = ap.parse_args(argv[:k]), argv[k + 1:]
+    else:
+        args, cmd = ap.parse_args(argv), []
+    if not cmd:
+        ap.error("missing command after --")
+    hosts = [args.host] if args.host else [
+        h for h in (args.hosts or os.environ.get("RRUN_HOSTS") or DEFAULT_HOSTS).split(",") if h]
+
+    root = project_root()
+    rdir = remote_dir(root)
+    cwd = os.getcwd()
+    rel = os.path.relpath(cwd, root) if os.path.commonpath([cwd, root]) == root else "."
+    has_pyproject = find_pyproject(cwd, root)
+    hook = os.path.isfile(os.path.join(root, ".rrun.sh"))
+    if args.split:
+        return run_split(args, cmd, hosts, root, rdir, has_pyproject, rel, hook)
+
+    if args.dry_run:
+        host = hosts[0]
+    else:
+        ranked = probe_all(hosts)
+        if not ranked:
+            sys.exit("rrun: no reachable hosts among " + ",".join(hosts))
+        host = ranked[0][1]
+        if args.verbose:
+            log(f"rrun: chose {host} ({ranked[0][0]:.2f} load/core)")
+    if not args.no_sync and not sync(host, root, rdir, args.verbose, args.dry_run):
+        return 255
+    use_uv = args.uv or (has_pyproject and cmd[0] in PY_CMDS)
+    c = ssh_cmd(host, remote_script(rdir, cmd, use_uv, has_pyproject, (), rel, args.env, hook), sys.stdout.isatty())
+    if args.dry_run or args.verbose:
+        log("+ " + shlex.join(c))
+    if args.dry_run:
+        return 0
+    try:
+        return subprocess.call(c)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

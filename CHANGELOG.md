@@ -1,3 +1,10 @@
+# [2.5.0](https://github.com/metril/tools/compare/v2.4.0...v2.5.0) (2026-12-02)
+
+
+### Features
+
+* rrun remote workbench runner ([8fea740](https://github.com/metril/tools/commit/8fea7408cd060ab0d3f3ed5c86c5624915cfdbfd))
+
 # [2.4.0](https://github.com/metril/tools/compare/v2.3.1...v2.4.0) (2026-11-22)
 
 

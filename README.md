@@ -105,23 +105,3 @@ no third-party actions. PR automation uses the built-in `git` + `gh` CLI, and re
 Edit the `Dockerfile` (and pin + gate it in `versions.json` /
 `scripts/check-upstream.sh` if it comes from a tracked upstream), commit with a
 `feat:`/`fix:` message, and the release pipeline handles the rest.
-
-## `rrun` (remote workbench runner)
-
-[`bin/rrun`](bin/rrun) is a stdlib-only Python 3 CLI that offloads a command to the
-least-loaded SSH workbench (`rhapso-wb`, `chronos-wb`; override with `RRUN_HOSTS` or
-`-H`/`--hosts`). It rsyncs the project (honouring `.gitignore`, never `.venv`,
-`node_modules`, `.git`) to `/work/<name>-<hash>` and runs the command there.
-
-```bash
-rrun -- make build                 # plain command via bash -lc
-rrun -- pytest -q                  # pyproject.toml present: uv sync + uv run
-rrun --split --local -- pytest     # shard pytest across hosts (+ this machine)
-rrun --dry-run -v -- pytest        # print ssh/rsync commands only
-```
-
-Flags: `-H host`, `--hosts a,b`, `--split`, `--local`, `--uv`, `-e KEY=VAL` (repeatable), `--local-setup`, `--no-sync`, `--dry-run`, `-v`.
-
-Runs in the same subdirectory you call it from (monorepos: `cd api && rrun -- pytest`). Optional per-project `.rrun.sh` at the git root runs on each host after sync (e.g. start Postgres/Redis in the workbench DinD); it may append `KEY=VAL` lines to `$RRUN_ENV_FILE`, which are exported before the command. Services are reached as host `workbench-dind`. Add `.test_durations` (`pytest --store-durations`) so `--split` balances shards by time.
-Exit code passes through; `--split` prefixes output with `[host]` and prints a per-shard
-summary. Tests: `pytest -n auto tests/`.
